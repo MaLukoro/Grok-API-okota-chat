@@ -36,7 +36,7 @@ import {
   saveFile,
   saveProject,
 } from "./db.js";
-import { chatComplete, chatStream, fetchCreditBalance, formatUsd, listModels, sanitizeApiKey } from "./xai.js?v=38";
+import { chatComplete, chatStream, fetchCreditBalance, formatUsd, listModels, sanitizeApiKey } from "./xai.js?v=41";
 import { ragMetaFrom, retrieveFromFiles } from "./rag.js";
 import {
   CHUNK_CHARS,
@@ -264,16 +264,28 @@ function renderCreditUi() {
 
   if (snap && (snap.ledgerUsd != null || snap.purchasedUsd != null || snap.usedUsd != null || snap.anchorUsd != null)) {
     const bits = [];
-    if (snap.anchorUsd != null) bits.push(`入金 ${formatUsd(snap.anchorUsd)}`);
-    else if (snap.ledgerUsd != null || snap.purchasedUsd != null) {
-      bits.push(`台帳 ${formatUsd(snap.ledgerUsd ?? snap.purchasedUsd)}`);
-    }
-    if (snap.usedUsd != null) {
-      const since = snap.usageSince ? `自${snap.usageSince} ` : "";
-      bits.push(`${since}使用 ${formatUsd(snap.usedUsd)}`);
-    }
-    if (snap.ledgerUsd != null && snap.anchorUsd != null && Math.abs(snap.ledgerUsd - snap.anchorUsd) > 0.009) {
-      bits.push(`台帳 ${formatUsd(snap.ledgerUsd)}`);
+    const posted = snap.creditMode === "posted" || snap.usageAnchorKind === "spend" || snap.usageAnchorKind === "month";
+    if (posted) {
+      if (snap.ledgerUsd != null) bits.push(`台帳 ${formatUsd(snap.ledgerUsd)}`);
+      if (snap.usedUsd != null) {
+        const since = snap.usageSince ? `自${snap.usageSince} ` : "";
+        bits.push(`${since}使用 ${formatUsd(snap.usedUsd)}`);
+      }
+      if (snap.anchorUsd != null && snap.ledgerUsd != null && Math.abs(snap.ledgerUsd - snap.anchorUsd) > 0.009) {
+        bits.push(`直近入金 ${formatUsd(snap.anchorUsd)}`);
+      }
+    } else {
+      if (snap.anchorUsd != null) bits.push(`入金 ${formatUsd(snap.anchorUsd)}`);
+      else if (snap.ledgerUsd != null || snap.purchasedUsd != null) {
+        bits.push(`台帳 ${formatUsd(snap.ledgerUsd ?? snap.purchasedUsd)}`);
+      }
+      if (snap.usedUsd != null) {
+        const since = snap.usageSince ? `自${snap.usageSince} ` : "";
+        bits.push(`${since}使用 ${formatUsd(snap.usedUsd)}`);
+      }
+      if (snap.ledgerUsd != null && snap.anchorUsd != null && Math.abs(snap.ledgerUsd - snap.anchorUsd) > 0.009) {
+        bits.push(`台帳 ${formatUsd(snap.ledgerUsd)}`);
+      }
     }
     detailEl.textContent = bits.join(" · ");
   } else {
@@ -355,6 +367,8 @@ async function refreshCredits({ force = false, silent = false, fromUi = false } 
         usedSource: snap.usedSource,
         anchorUsd: snap.anchorUsd,
         usageSince: snap.usageSince || null,
+        usageAnchorKind: snap.usageAnchorKind || null,
+        creditMode: snap.creditMode || null,
         billingCycle: snap.billingCycle || null,
         usageError: snap.usageError || null,
         usageRange: snap.usageRange || null,

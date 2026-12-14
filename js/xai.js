@@ -416,10 +416,14 @@ export function formatUsd(n) {
 }
 
 /** クレジット計算のビルド印。ステータスに出してキャッシュ残りを見抜く。 */
-export const CREDIT_CALC_BUILD = 29;
+export const CREDIT_CALC_BUILD = 30;
 
 function pad2(n) {
   return String(n).padStart(2, "0");
+}
+
+function nearlyUsd(a, b, eps = 0.05) {
+  return a != null && b != null && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < eps;
 }
 
 function formatUsageTimestamp(d) {
@@ -445,6 +449,15 @@ function changeTimeMs(ch) {
   return Number.isFinite(t) ? t : 0;
 }
 
+function startOfUtcMonthMs(d = new Date()) {
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1, 0, 0, 0, 0);
+}
+
+function isoDayFromMs(ms) {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
 /**
  * 月次締めの SPEND と同刻・同額の PURCHASE は「振替」で、まろが買った分じゃない。
  * 実測: 2025-09-01T17:42:07 に SPEND +2500 と PURCHASE -2500 が同時。
@@ -461,11 +474,16 @@ function isPhantomRolloverPurchase(ch, spendByTime) {
 }
 
 /**
- * ライブ残の基準になる「本物の入金」。
- * 振替 PURCHASE を除いた直近の PURCHASE / AUTO_PURCHASE / MANUAL(付与)。
+ * 台帳の読み方。
+ * - pool: 月次締めが「元の入金額」をそのまま振替。台帳 ≒ 入金合計。残 = 台帳 − 初回入金以降の usage。
+ * - posted: 月次締めが「その時点の残」を振替、または SPEND で使用済みを台帳から落としている。
+ *   残 = 台帳 − 直近締め（なければ UTC 今月頭）以降の usage。
+ * v29 は常に「直近の本物入金 − それ以降の全 usage」だったので、月が変わって台帳が残額に
+ * 書き換わったあと、古い使用を二重に引いてコンソールより低く出た。
  */
-export function findCreditAnchor(balance) {
+export function analyzeCreditLedger(balance) {
   const changes = Array.isArray(balance?.changes) ? balance.changes : [];
+  const ledgerUsd = usdAbsFromCents(balance?.total);
   const spendByTime = new Map();
   for (const ch of changes) {
     if (String(ch?.changeOrigin || "") !== "SPEND") continue;
@@ -475,50 +493,98 @@ export function findCreditAnchor(balance) {
     if (usd != null) spendByTime.set(t, usd);
   }
 
-  let best = null;
+  const realCredits = [];
+  const spends = [];
   for (const ch of changes) {
     const origin = String(ch?.changeOrigin || "");
     const usd = usdAbsFromCents(ch.amount);
-    if (usd == null || usd < 0.0001) continue;
+    const ms = changeTimeMs(ch);
+    if (usd == null || usd < 0.0001 || !ms) continue;
+    const createTime = ch.createTime || ch.createTs;
 
-    let kind = null;
-    if (origin === "PURCHASE" || origin === "AUTO_PURCHASE") {
-      if (isPhantomRolloverPurchase(ch, spendByTime)) continue;
-      kind = "purchase";
-    } else if (origin === "MANUAL") {
-      // MANUAL は符号付き。クレジット付与は ledger 上ネガティブ（絶対値が増加）
-      const raw = centsToNumber(ch.amount);
-      if (raw == null || raw >= 0) continue;
-      kind = "manual";
-    } else {
+    if (origin === "SPEND") {
+      spends.push({ ms, usd, createTime, origin, kind: "spend" });
       continue;
     }
-
-    const ms = changeTimeMs(ch);
-    if (!ms) continue;
-    if (!best || ms >= best.ms) {
-      best = {
-        ms,
-        usd,
-        kind,
-        createTime: ch.createTime || ch.createTs,
-        origin,
-      };
+    if (origin === "PURCHASE" || origin === "AUTO_PURCHASE") {
+      if (isPhantomRolloverPurchase(ch, spendByTime)) continue;
+      realCredits.push({ ms, usd, createTime, origin, kind: "purchase" });
+    } else if (origin === "REFUND") {
+      realCredits.push({ ms, usd, createTime, origin, kind: "refund" });
+    } else if (origin === "MANUAL") {
+      const raw = centsToNumber(ch.amount);
+      if (raw == null || raw >= 0) continue;
+      realCredits.push({ ms, usd, createTime, origin, kind: "manual" });
     }
   }
-  return best;
+  realCredits.sort((a, b) => a.ms - b.ms);
+  spends.sort((a, b) => a.ms - b.ms);
+
+  const sumPurchased = realCredits.reduce((s, c) => s + c.usd, 0);
+  const firstCredit = realCredits[0] || null;
+  const lastCredit = realCredits[realCredits.length - 1] || null;
+  const lastSpend = spends[spends.length - 1] || null;
+
+  const poolRestate =
+    lastSpend &&
+    (nearlyUsd(lastSpend.usd, lastCredit?.usd) || nearlyUsd(lastSpend.usd, sumPurchased));
+  const ledgerMatchesPool = nearlyUsd(ledgerUsd, sumPurchased) || nearlyUsd(ledgerUsd, lastCredit?.usd);
+  const mode = ledgerMatchesPool && (!lastSpend || poolRestate) ? "pool" : "posted";
+
+  let anchor = null;
+  if (mode === "posted") {
+    if (lastSpend) {
+      anchor = { ...lastSpend, mode };
+    } else {
+      const ms = startOfUtcMonthMs();
+      anchor = {
+        ms,
+        usd: ledgerUsd,
+        kind: "month",
+        origin: "MONTH",
+        createTime: `${isoDayFromMs(ms)}T00:00:00Z`,
+        mode,
+      };
+    }
+  } else if (firstCredit) {
+    anchor = { ...firstCredit, mode };
+  } else if (lastSpend) {
+    anchor = { ...lastSpend, mode: "posted" };
+  }
+
+  return {
+    ledgerUsd,
+    realCredits,
+    spends,
+    sumPurchased,
+    firstCredit,
+    lastCredit,
+    lastSpend,
+    mode: anchor?.mode || mode,
+    anchor,
+  };
+}
+
+/**
+ * usage 窓の始点。pool なら初回の本物入金、posted なら直近締め。
+ */
+export function findCreditAnchor(balance) {
+  return analyzeCreditLedger(balance).anchor;
 }
 
 function usageWindowFromAnchor(anchor, balance) {
   const start = new Date(anchor.ms);
-  start.setUTCHours(0, 0, 0, 0);
+  // 入金日は 00:00 UTC から。締め時刻そのものからだと、締め前の同日消費が窓に残る。
+  // posted の締めは「この瞬間までの使用は台帳に乗った」ので、締め時刻を始点にする。
+  if (anchor.kind !== "spend" && anchor.kind !== "month") {
+    start.setUTCHours(0, 0, 0, 0);
+  }
 
   let endMs = Date.now() + 86400000;
   for (const ch of balance?.changes || []) {
     const ms = changeTimeMs(ch);
     if (ms > endMs) endMs = ms + 86400000;
   }
-  // API 側の時計が壁時計より昔の年でも、アンカー以降〜十分先まで取る
   const end = new Date(endMs);
   if (end.getTime() - start.getTime() < 86400000) {
     end.setUTCDate(end.getUTCDate() + 2);
@@ -532,29 +598,34 @@ function usageWindowFromAnchor(anchor, balance) {
 }
 
 /**
- * ライブ残 = 本物の入金額 − その時点からの全消費。
- * 「今月だけ」だと締め前の消費が抜けてコンソールより高く出る。
+ * ライブ残 = 台帳 − まだ台帳に乗っていない usage。
+ * 窓の始点は analyzeCreditLedger のアンカー。
  */
 export function parseCreditSnapshot(balance, invoice, usageSinceAnchorUsd = null, anchor = null) {
-  const ledgerUsd = usdAbsFromCents(balance?.total) ?? usdAbsFromCents(invoice?.coreInvoice?.prepaidCredits);
+  const analysis = analyzeCreditLedger(balance);
+  const ledgerUsd =
+    analysis.ledgerUsd ?? usdAbsFromCents(invoice?.coreInvoice?.prepaidCredits);
   const invoiceUsed = usdAbsFromCents(invoice?.coreInvoice?.prepaidCreditsUsed) ?? 0;
-  const resolvedAnchor = anchor || findCreditAnchor(balance);
+  const resolvedAnchor = anchor || analysis.anchor;
+  const creditMode = resolvedAnchor?.mode || analysis.mode;
 
   let usedUsd = 0;
   let usedSource = "none";
   let remainingUsd = null;
 
   if (invoiceUsed > 0.0001 && ledgerUsd != null) {
-    // postpaid 混在で invoice が使えるときだけ従来式
     usedUsd = invoiceUsed;
     usedSource = "invoice";
     remainingUsd = Math.max(0, (usdAbsFromCents(invoice?.coreInvoice?.prepaidCredits) ?? ledgerUsd) - invoiceUsed);
-  } else if (resolvedAnchor && usageSinceAnchorUsd != null && Number.isFinite(usageSinceAnchorUsd)) {
+  } else if (resolvedAnchor && usageSinceAnchorUsd != null && Number.isFinite(usageSinceAnchorUsd) && ledgerUsd != null) {
+    usedUsd = Math.max(0, usageSinceAnchorUsd);
+    usedSource = "usage";
+    remainingUsd = Math.max(0, ledgerUsd - usedUsd);
+  } else if (resolvedAnchor && usageSinceAnchorUsd != null && Number.isFinite(usageSinceAnchorUsd) && resolvedAnchor.usd != null) {
     usedUsd = Math.max(0, usageSinceAnchorUsd);
     usedSource = "usage";
     remainingUsd = Math.max(0, resolvedAnchor.usd - usedUsd);
   } else if (ledgerUsd != null) {
-    // usage 失敗時は台帳のみ（コンソールより高く出ることがある）
     remainingUsd = ledgerUsd;
     usedUsd = 0;
     usedSource = "ledger";
@@ -562,16 +633,21 @@ export function parseCreditSnapshot(balance, invoice, usageSinceAnchorUsd = null
 
   const sinceLabel = resolvedAnchor?.createTime
     ? String(resolvedAnchor.createTime).slice(0, 10)
-    : null;
+    : resolvedAnchor?.ms
+      ? isoDayFromMs(resolvedAnchor.ms)
+      : null;
 
   return {
     usedUsd,
     remainingUsd,
-    purchasedUsd: resolvedAnchor?.usd ?? ledgerUsd,
+    purchasedUsd: analysis.lastCredit?.usd ?? analysis.sumPurchased ?? ledgerUsd,
     ledgerUsd,
     usedSource,
-    anchorUsd: resolvedAnchor?.usd ?? null,
+    anchorUsd: analysis.lastCredit?.usd ?? resolvedAnchor?.usd ?? null,
     usageSince: sinceLabel,
+    usageAnchorKind: resolvedAnchor?.kind || null,
+    creditMode,
+    sumPurchasedUsd: analysis.sumPurchased || null,
     billingCycle: sinceLabel
       ? {
           year: Number(String(sinceLabel).slice(0, 4)) || null,
@@ -657,7 +733,8 @@ export async function fetchCreditBalance(settings) {
   }
 
   const invoiceUsed = usdAbsFromCents(invoice?.coreInvoice?.prepaidCreditsUsed) ?? 0;
-  const anchor = findCreditAnchor(balance);
+  const analysis = analyzeCreditLedger(balance);
+  const anchor = analysis.anchor;
   let usageSinceAnchorUsd = null;
   let usageError = null;
   let usageRange = null;
